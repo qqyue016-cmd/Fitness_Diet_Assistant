@@ -1,12 +1,15 @@
 """Streamlit 侧 HTTP 客户端：替代对 db / service / ai 的直接调用。"""
+import json
 import os
-from typing import Any
+from typing import Any, Iterator
 
 import httpx
 
 _BASE_URL = os.getenv('API_BASE_URL', 'http://127.0.0.1:8000')
 _PREFIX = '/api/v1'
 _DEFAULT_TIMEOUT = 10.0
+_CHAT_TIMEOUT = httpx.Timeout(180.0, connect=10.0)
+
 
 
 class ApiCallError(Exception):
@@ -92,3 +95,50 @@ def daily_summary(date: str, target: dict) -> dict:
 
 def parse_meal(text: str) -> dict:
     return _call('POST', '/parse', json={'text': text}, timeout=60.0)
+
+
+def stream_chat(messages: list[dict], target: dict, goal: str = '') -> Iterator[dict]:
+    """逐条产出 /chat 的 SSE 事件（text / tool / tool_result）。
+
+    服务端的 done 与 error 不产出：done 用于判定流是否完整，error 转成 ApiCallError。
+    """
+    payload = {
+        'messages': [{'role': m['role'], 'content': m['content']} for m in messages],
+        'target': target,
+        'goal': goal,
+    }
+    got_done = False
+
+    try:
+        with _get_client().stream('POST', '/chat', json=payload,
+                                  timeout=_CHAT_TIMEOUT) as resp:
+            if not resp.is_success:
+                resp.read()                      # stream 模式下不先 read，json() 会抛 ResponseNotRead
+                raise _parse_error(resp)
+
+            for line in resp.iter_lines():
+                if not line.startswith('data: '):
+                    continue
+                try:
+                    ev = json.loads(line[len('data: '):])
+                except ValueError:
+                    continue                     # 坏帧跳过，不中断整条流
+
+                kind = ev.get('type')
+                if kind == 'done':
+                    got_done = True
+                    break
+                if kind == 'error':
+                    raise ApiCallError(resp.status_code,
+                                       ev.get('code', 'AI_UPSTREAM_ERROR'),
+                                       ev.get('message', 'AI 服务出错'))
+                yield ev
+    except httpx.ConnectError as e:
+        raise ApiCallError(0, 'NETWORK_ERROR', f'无法连接后端服务：{e}') from e
+    except httpx.HTTPError as e:
+        raise ApiCallError(0, 'NETWORK_ERROR', f'响应中断：{e}') from e
+
+
+if not got_done:
+        raise ApiCallError(0, 'STREAM_INTERRUPTED', 'AI 响应中断，请重试')
+

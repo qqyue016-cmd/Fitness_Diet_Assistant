@@ -1,10 +1,15 @@
-from datetime import datetime
-
 import streamlit as st
 
-from ai.agent import chat_stream
-from utils.rag_parse import parse_sources
+import api_client
 from utils.logger_tool import logger
+from utils.rag_parse import parse_sources
+
+TOOL_LABELS = {
+    "search_knowledge": "📚 查询营养知识库",
+    "today_report": "📊 查询今日摄入",
+    "search_foods_tool": "🔍 搜索食物库",
+}
+MAX_HISTORY = 40
 
 st.title("问问 AI")
 
@@ -36,32 +41,31 @@ else:
             buf = ""
             source = []
             try:
-                for ev in chat_stream(history, plan["target"],
-                                      datetime.now().strftime("%Y-%m-%d"),
-                                      st.session_state.get("goal_label", "")):
+                for ev in api_client.stream_chat(history[-MAX_HISTORY:], plan["target"],
+                                                 st.session_state.get("goal_label", "")):
                     if ev["type"] == "text":
                         buf += ev["content"]
                         box.markdown(buf)
-
                     elif ev["type"] == "tool":
-                        label = {"search_knowledge": "📚 查询营养知识库",
-                                 "today_report": "📊 查询今日摄入",
-                                 "search_foods_tool": "🔍 搜索食物库"}.get(ev["name"], f"调用 {ev['name']}")
-                        hint.caption(label)
-                    elif ev['type'] == "tool_result":
-                        if ev["name"] == "search_knowledge":
+                        hint.caption(TOOL_LABELS.get(ev["name"], f"调用 {ev['name']}"))
+                    elif ev["type"] == "tool_result":
+                        if ev.get("name") == "search_knowledge":
                             source.append(ev["content"])
-                hint.empty()
-
-                if source:
-                    sources = parse_sources("\n".join(source))
-                    with st.expander("📖 参考资料"):
-                        for s in sources:
-                            st.markdown(f"**[{s['idx']}] {s['doc']} · {s['section']}**　\n{s['source']}")
-
+            except api_client.ApiCallError as e:
+                logger.warning("chat 中断: %s", e.message)
+                box.error(f"AI 服务出错了：{e.message}")
+                history.pop()
             except Exception:
                 logger.exception("chat_stream failed")
                 box.error("AI 服务出错了，请稍后重试。")
                 history.pop()
             else:
-                history.append({"role": "assistant", "content": buf, "sources": parse_sources("\n".join(source))})
+                refs = parse_sources("\n".join(source))
+                if refs:
+                    with st.expander(f"📖 参考资料（{len(refs)} 条）"):
+                        for s in refs:
+                            st.markdown(f"**[{s['idx']}] {s['doc']} · {s['section']}**　\n{s['source']}")
+                if buf:
+                    history.append({"role": "assistant", "content": buf, "sources": refs})
+            finally:
+                hint.empty()
