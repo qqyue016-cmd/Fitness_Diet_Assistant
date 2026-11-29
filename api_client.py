@@ -138,7 +138,6 @@ def stream_chat(messages: list[dict], target: dict, goal: str = '') -> Iterator[
     except httpx.HTTPError as e:
         raise ApiCallError(0, 'NETWORK_ERROR', f'响应中断：{e}') from e
 
-
-if not got_done:
+    if not got_done:
         raise ApiCallError(0, 'STREAM_INTERRUPTED', 'AI 响应中断，请重试')
 
