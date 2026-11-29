@@ -3,7 +3,7 @@ from datetime import datetime
 import streamlit as st
 
 from ai.agent import chat_stream
-from rag.rag_service import parse_sources
+from utils.rag_parse import parse_sources
 from utils.logger_tool import logger
 
 st.title("问问 AI")
