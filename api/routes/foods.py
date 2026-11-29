@@ -19,3 +19,8 @@ def search(keyword: str = Query(..., min_length=1, max_length=20),
     if not kw:
         raise InvalidParam('keyword 不能为空白')
     return db.search_foods(kw)[:limit]
+
+@router.get('/foods/names', response_model=list[str])
+def get_food_names():
+    return db.get_all_food_names()
+

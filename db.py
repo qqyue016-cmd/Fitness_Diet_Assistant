@@ -117,6 +117,21 @@ def search_foods(keyword: str) -> list[dict]:
         cursor.close()
         conn.close()
 
+
+# 获取所有食物名称
+def get_all_food_names() -> list[str]:
+    conn = get_connect()
+    cursor = conn.cursor()
+    try:
+        sql_text = f'SELECT name FROM {config_sqlite["TABLE_NAME"]} ORDER BY name'
+        return [r['name'] for r in cursor.execute(sql_text)]
+    except sqlite3.Error as e:
+        raise RuntimeError(f'查询数据失败：{str(e)}') from e
+    finally:
+        cursor.close()
+        conn.close()
+
+
 #—————————— intake_table ——————————————————————
 # 规范记录时间‘YYYY-MM-DD’
 def _normalize_date(date: str) -> str:

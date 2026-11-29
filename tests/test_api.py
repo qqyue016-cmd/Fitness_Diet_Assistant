@@ -95,6 +95,18 @@ class TestFoodsSearch:
         assert_422(r)
 
 
+class TestFoodNames:
+    def test_food_names_ok(self, client):
+        r = client.get(f'{P}/foods/names')
+        assert r.status_code == 200
+        names = r.json()
+
+        assert len(names) > 0
+        assert all(isinstance(n, str) for n in names)
+        assert names == sorted(names)
+        assert '鸡胸肉' in names
+
+
 # intake
 class TestIntake:
     def test_intake_post_ok(self, client):
