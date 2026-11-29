@@ -2,11 +2,9 @@ from datetime import datetime
 
 import streamlit as st
 
-import db
-import service
-from ai.error import AIServiceError
-from ai.pipeline import parse_and_validate
+import api_client
 from utils.config_tool import config_calc
+
 
 ACTIVITY_LABELS = {"sedentary": "久坐", "light": "轻度活动", "moderate": "中度活动",
                    "high": "高度活动", "extreme": "极高活动"}
@@ -14,6 +12,14 @@ GOAL_LABELS = {"muscle_gain": "增肌", "fat_loss": "减脂", "maintain": "维�
 
 st.set_page_config(page_title='Fitness_Diet_Assistant', page_icon='🥘', layout='wide')
 st.title(body='健身饮食助手', text_alignment='center')
+
+try:
+    food_names = api_client.get_food_names()
+except api_client.ApiCallError as e:
+    st.error(f'后端服务不可用：{e.message}')
+    st.info('请先启动 API 服务：uvicorn api.main:app --port 8000')
+    st.stop()
+
 tab1, tab2 = st.tabs(["我的计划", "今日记录"])
 
 # 侧边栏，存放用户画像
@@ -35,7 +41,7 @@ with st.sidebar:
 
     # 按钮生成计划
     if st.button("生成计划", width="stretch"):
-        st.session_state["plan"] = service.build_plan(gender, weight, height, age, activity, goal)
+        st.session_state["plan"] = api_client.create_plan({"gender": gender, "weight_kg": weight, "height_cm": height, "age": age, "activity_level": activity, "goal": goal})
         st.session_state["goal_label"] = GOAL_LABELS[goal]
 
     # app.py 里，放在显眼位置（比如 tabs 之前）
@@ -74,8 +80,8 @@ with tab2:
         else:
             try:
                 with st.spinner('解析中...'):
-                    st.session_state['parsed'] = parse_and_validate(text)
-            except AIServiceError:
+                    st.session_state['parsed'] = api_client.parse_meal(text)
+            except api_client.ApiCallError:
                 st.error("解析服务暂时不可用，请稍后重试。手动记录仍可正常使用。")
 
     parsed = st.session_state.get('parsed')
@@ -89,10 +95,14 @@ with tab2:
                     c1, c2 = st.columns([4, 1])
                     c1.write(f"{item['raw']} → {item['food']} {item['grams']}g")
                     if c2.button("添加", key=f"add_ok_{i}"):
-                        db.add_intake(date_str, item["food"], item["grams"])
-                        parsed["ok"].pop(i)  # 已处理，移出待确认
-                        st.session_state["parsed"] = parsed
-                        st.rerun()
+                        try:
+                            api_client.add_intake(date_str, item["food"], item["grams"])
+                        except api_client.ApiCallError as e:
+                            st.error(f'添加失败：{e.message}')
+                        else:
+                            parsed["ok"].pop(i)  # 已处理，移出待确认
+                            st.session_state["parsed"] = parsed
+                            st.rerun()
 
             if parsed["ambiguous"]:
                 st.warning(f'需确认（{len(parsed["ambiguous"])} 项）')
@@ -101,10 +111,14 @@ with tab2:
                     for j, candidate in enumerate(item["candidates"]):
                         c1.write(f"{item['raw']} → {candidate}{item['grams']}")
                         if c2.button("添加", key=f"add_amb_{i}_{j}"):
-                            db.add_intake(date_str, candidate, item["grams"])
-                            parsed["ambiguous"].pop(i)  # 已处理，移出待确认
-                            st.session_state["parsed"] = parsed
-                            st.rerun()
+                            try:
+                                api_client.add_intake(date_str, candidate, item["grams"])
+                            except api_client.ApiCallError as e:
+                                st.error(f'添加失败：{e.message}')
+                            else:
+                                parsed["ambiguous"].pop(i)  # 已处理，移出待确认
+                                st.session_state["parsed"] = parsed
+                                st.rerun()
 
             if st.button("清空待确认", key="clear_parsed"):
                 st.session_state.pop("parsed", None)
@@ -126,14 +140,17 @@ with tab2:
                         elif item['grams'] is None:
                             st.warning('该项缺少克数，无法添加')
                         else:
-                            result = db.query_food(revise)
-                            if result:
-                                db.add_intake(date_str, result["name"], item["grams"])
-                                parsed["not_found"].pop(i)  # 已处理，移出待确认
-                                st.session_state["parsed"] = parsed
-                                st.rerun()
+                            try:
+                                api_client.add_intake(date_str, revise, item['grams'])
+                            except api_client.ApiCallError as e:
+                                if e.code == 'FOOD_NOT_FOUND':
+                                    st.warning(f'数据库中未找到 {revise}，试试更完整的名称')
+                                else:
+                                    st.error(f'添加失败：{e.message}')
                             else:
-                                st.warning(f'数据库中未找到 {revise},试试更完整的名称')
+                                parsed['not_found'].pop(i)
+                                st.session_state['parsed'] = parsed
+                                st.rerun()
 
             if parsed["invalid"]:
                 st.error(f'数据错误（{len(parsed["invalid"])} 项）')
@@ -149,21 +166,25 @@ with tab2:
     # 食物选择器和克数输入
     st.divider()
     st.subheader('手动记录')
-    foods = [f["name"] for f in db.search_foods("")]  # 全部食物名
+    foods = food_names  # 全部食物名
     food = st.selectbox("食物", options=foods)
     grams = st.number_input("克数(g)", min_value=1.0, value=100.0, step=10.0)
 
     # 添加按钮
     if st.button("添加"):
-        db.add_intake(date_str, food, grams)
-        st.rerun()
+        try:
+            api_client.add_intake(date_str, food, grams)
+        except api_client.ApiCallError as e:
+            st.error(f'添加失败：{e.message}')
+        else:
+            st.rerun()
 
     # 显示今日记录
     plan = st.session_state.get("plan")
     if plan is None:
         st.warning('请先生成计划，否则无法计算缺口')
     else:
-        report = service.build_daily_report(date_str, plan['target'])
+        report = api_client.daily_summary(date_str, plan['target'])
 
         # 记录列表+删除
         st.divider()
@@ -188,8 +209,12 @@ with tab2:
                 c[4].write(f'{item["fat_g"]:.0f}g')
                 c[5].write(f'{item["carb_g"]:.0f}g')
                 if c[6].button('删除', key=f'del_{item["id"]}'):
-                    db.delete_intake(item['id'])
-                    st.rerun()
+                    try:
+                        api_client.delete_intake(item['id'])
+                    except api_client.ApiCallError as e:
+                        st.error(f'删除失败：{e.message}')
+                    else:
+                        st.rerun()
 
         # 汇总
         st.divider()
