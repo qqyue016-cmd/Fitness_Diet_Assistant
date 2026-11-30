@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.idea/
+.git/
+.env
+logs/
+data/chroma/
+data/*.db
+tests/
+evals/results/
+实验数据.md
+*.pdf
