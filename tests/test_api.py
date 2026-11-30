@@ -9,6 +9,13 @@ from api.main import app
 from api.routes import ai_chat, ai_parse
 
 TEST_DATE = '1900-01-01'
+
+class TestHealth:
+    def test_health_ok(self, client):
+        r = client.get('/health')
+        assert r.status_code == 200
+        assert r.json() == {'status': 'ok'}
+
 P = '/api/v1'
 
 BODY = {'gender': 'male', 'weight_kg': 70, 'height_cm': 175, 'age': 22,
