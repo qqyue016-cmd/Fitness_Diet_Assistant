@@ -4,6 +4,7 @@ import streamlit as st
 
 import api_client
 from utils.config_tool import config_calc
+from utils.auth_gate import require_access
 
 
 ACTIVITY_LABELS = {"sedentary": "久坐", "light": "轻度活动", "moderate": "中度活动",
@@ -11,6 +12,7 @@ ACTIVITY_LABELS = {"sedentary": "久坐", "light": "轻度活动", "moderate": "
 GOAL_LABELS = {"muscle_gain": "增肌", "fat_loss": "减脂", "maintain": "维持"}
 
 st.set_page_config(page_title='Fitness_Diet_Assistant', page_icon='🥘', layout='wide')
+require_access()
 st.title(body='健身饮食助手', text_alignment='center')
 
 try:

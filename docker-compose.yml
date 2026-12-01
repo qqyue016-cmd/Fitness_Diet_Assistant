@@ -26,6 +26,7 @@ services:
     image: diet-ui:v1
     container_name: diet-ui
     environment:
+      - DEMO_ACCESS_TOKEN=${DEMO_ACCESS_TOKEN}
       - API_BASE_URL=http://api:8000
     ports:
       - "8501:8501"

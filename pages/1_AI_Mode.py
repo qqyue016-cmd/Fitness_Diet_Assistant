@@ -3,6 +3,9 @@ import streamlit as st
 import api_client
 from utils.logger_tool import logger
 from utils.rag_parse import parse_sources
+from utils.auth_gate import require_access
+
+require_access()
 
 TOOL_LABELS = {
     "search_knowledge": "📚 查询营养知识库",
