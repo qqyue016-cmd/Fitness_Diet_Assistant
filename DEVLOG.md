@@ -3061,3 +3061,258 @@ limit=99     : detail 类型 list，长度 1
 - **「集合端点搜不到为什么返回 200 而不是 404」**：404 是「资源不存在」，`[]` 是「条件命中 0 条」。集合端点返回 404 会破坏语义，前端无法区分「没搜到」和「搜索服务挂了」。GitHub API 的 `/search` 同样如此。
 
 - **「DELETE 第二次为什么返回 404 而不是 204」**：两种设计都合理。204 更符合 HTTP 幂等性；404 让客户端能区分「删掉了」与「本来就没有」，在「点删除发现记录不存在」这个交互里，后者信息量更大。测试锁的是当前选择，将来改设计时它会提醒同步改。
+
+## 2026-11-26 ｜ V1.5 第 3 块补完：`/parse` 与 `/chat` 测试
+
+### 目标与结果
+
+补齐 API 层最后两个端点。此前 `/parse` 与 `/chat` 零覆盖——它们是唯一走 LLM 的路径，也是最贵的两条，属于「最容易悄悄坏、最不容易被手工回归发现」的位置。
+
+| 项 | 结果 |
+|---|---|
+| 新增用例 | `TestParse` 3 + `TestChat` 4 |
+| 全量测试 | **102 passed**（93 + 9，另 2 条为 4.0 的 `TestFoodNames` 与 `/health`） |
+| 真实 LLM 调用 | 0 次，全部 `monkeypatch` |
+| 变异验证 | 3 处植入，2 处被抓，1 处判定为等价变异 |
+
+### 完成的事
+
+1. **必须 mock 的理由不是速度，是额度 + 网络抖动 + 脏数据。** `/parse` 一次 2~5s，几十次跑下来就是几分钟和一笔真实账单；更麻烦的是它有副作用，会往 `intake` 写真实记录，测试跑完库里多出一堆「2020-01-01 鸡胸肉 100g」这类垃圾。
+2. **patch 目标选路由模块的命名空间。** `api/routes/ai_parse.py` 里 `from ai.pipeline import parse_and_validate` 之后，名字已绑定在本模块上。patch `ai.pipeline.parse_and_validate` 不生效——路由用的是改前那个引用。
+3. **SSE 断言抽了个 `sse_events(resp)` helper。** 按 `\n\n` 切帧、校验每行 `data: ` 前缀、`json.loads` 后返回列表。这样「有没有发 done」「error 之后是否还有 done」都能直接断言，不用在测试里拼字节串。
+4. **`/chat` 四条分别锁**：正常流（含 done 哨兵）、上游报错（**有 error 且无 done**）、空 messages（422）、`role=system` 被拒（422）。
+
+### 问题
+
+**问题一：`test_parse_ok` 是假绿。**
+
+mock 写成 `lambda text: parsed`——**忽略入参**。这意味着路由层哪怕把 `body.text` 丢掉、传了空字符串、传了别的字段，测试照样绿。
+
+修法：闭包记下实参，断言 `seen['text'] == text`。一行之差，从「证明端点不 500」变成「证明参数真的传下去了」。
+
+**问题二：我误判了一个等价变异。**
+
+把 `yield done` 从 `try` 外挪到 `try` 内部的末尾，测试没红。我第一反应判「测试无效」，这个判断是错的。
+
+`for` 循环在异常发生时被跳出，函数根本走不到 `try` 的最后一行——这个改动不可观测。真正拦住「出错后继续发 done」的是 `except` 分支里的 `return`（见 `api/routes/ai_chat.py`）。
+
+### 可迁移规则
+
+1. **判断测试有效性前，先判断变异是否可观测。** 等价变异抓不到是正常的；把它当成「测试无效」，会导致为了抓一个抓不到的变异而写出过度耦合的测试。
+2. **mock 必须记录入参。** 忽略参数的 lambda 是最常见的假绿来源——它让「参数没传」和「参数传错了」两种缺陷同时隐身。
+3. **LLM 相关端点的测试默认全 mock。** 真调用一次的成本不止是钱：还有不可复现（模型版本会变）、慢（2~5s/次）、写脏数据（有副作用的端点）。
+
+### 面试素材
+
+- **「依赖大模型的接口怎么测」**：分两层。协议层（状态码、错误码、SSE 帧序列、参数透传）全部 mock，做到毫秒级、零额度；行为层（解析准不准、回答对不对）不放进 pytest，走离线评测集。混在一起会得到一个又慢又不稳、还说不清是「协议坏了」还是「模型变了」的测试套件。
+
+---
+
+## 2026-11-27 ~ 29 ｜ V1.5 第 4 块：UI 全面改走 HTTP
+
+### 目标与结果
+
+把 `app.py` 与 `pages/1_AI_Mode.py` 里所有直连 `db` / `service` / `ai` 的调用换成 HTTP。这是 V1.5 的分水岭：改完之后 UI 进程与后端进程彻底解耦，才谈得上两个容器。
+
+| 项 | 结果 |
+|---|---|
+| 新增端点 | `GET /api/v1/foods/names`（`list[str]`） |
+| 新增客户端 | `api_client.py`，12 个函数 + `ApiCallError` |
+| 替换点 | `app.py` 11 处直连全部改走 HTTP |
+| 新增文件 | `utils/rag_parse.py`（`parse_sources` 剥离） |
+| UI 侧模块数 | **2040 → 117** |
+| 全量测试 | 103 passed |
+
+### 完成的事
+
+1. **4.0 补 `/foods/names`。** UI 首屏要全量食物名做下拉框，`db.search_foods("")` 能拿全表，但 HTTP 层没有对应能力：`/foods` 只查单个，`/foods/search` 的 `keyword` 有 `min_length=1`、`limit` 上限 50（食物共 104 条，必截断）。
+
+   两个被否的方案：把 `/foods` 的 `name` 改成可选——`response_model` 是单个 `FoodOut`，要返回列表就得重载返回类型，等于一个 URL 两种语义；把 `/foods/search` 的 `keyword` 放开为空——`limit` 上限仍在，104 条拿不全，除非再去掉 `limit` 约束，那 `LIKE '%%'` 就成了全表扫描的公开入口。
+
+   `/foods/names` 返回 `list[str]` 而不是 `list[FoodOut]`：UI 下拉框只要名称，104 条 × 5 个数值字段全是无用载荷。BFF 裁剪，不把「数据库长什么样」暴露给前端。
+
+2. **`api_client.py` 的边界设计。** `ApiCallError` **不继承** `AIServiceError`——后者定义在 `ai/error.py`，继承它就意味着客户端 import 服务端包，第 4 块刚拆掉的东西又回来了。客户端有自己的错误类型：`status` + `code` + `message`，网络层失败统一 `status=0` / `code=NETWORK_ERROR`。
+
+   `httpx.Client` 用模块级懒单例，保持长连接；`_call` 统一处理非 2xx（解析后端错误体，解析失败兜底）与 204（返回 `None`）。
+
+3. **`app.py` 顶部熔断。** 第一屏 `get_food_names()` 失败就 `st.error` + `st.info('请先启动 API 服务')` + `st.stop()`。把「后端起没起」变成明确的用户可见状态，而不是让页面渲染到一半崩在某个 `undefined` 上。
+
+4. **五处写操作统一 `try / except / else`。** `else` 里才做 `pop` 清空输入和 `st.rerun()`。
+
+5. **4.3 `stream_chat`。** `httpx.stream` 逐行读、剥 `data:` 前缀、`done` 吞掉并置哨兵、`error` 转 `ApiCallError`。三处细节：`_CHAT_TIMEOUT = httpx.Timeout(180.0, connect=10.0)`（读超时与连接超时语义不同，不能共用同一个值）；`got_done` 哨兵区分「说完」与「断了」；payload 只挑 `role` / `content`，不依赖 pydantic 的 `extra=ignore` 去丢 `sources`。
+
+6. **`parse_sources` 剥离。** `rag/rag_service.py` 第 4 行是模块级 `vector = VectorStoreService()`——构造期就打开 chroma 目录、调 `get_embedding_model()`（要 key）。UI 只需要那个纯正则函数，却被迫连带加载 chromadb / langchain_core / openai。抽到 `utils/rag_parse.py`（只 `import re`）后，UI 侧模块数从 **2040 降到 117**。`rag_service.py` 保留 re-export，`tests/test_rag_service.py` 零改动（`p2 is parse_sources` 验证仍是同一对象）。
+
+### 问题
+
+**问题一：漏 `else` 导致静默失败 + 数据丢失。**
+
+`try: 写入 / except: 报错` 之后直接写 `st.rerun()`，漏了 `else`。后果有两层：
+
+- `st.rerun()` 在 `except` 之外，会**立刻重跑整个脚本**——刚弹给用户的错误提示被自己抹掉，页面看起来什么都没发生
+- `parsed["ok"].pop(i)` 写在 `try` 里、跟着 `rerun` 一起执行，等于「写入失败但本地结果被删」——数据从界面上消失，库里也没进去
+
+四处同类。修法是把 `pop` + `rerun` 全部移进 `else`。
+
+**问题二：`if not got_done` 缩进跑到模块级。**
+
+联调时 `import api_client` 直接 `NameError: name 'got_done' is not defined`，`app.py:5` 就炸，UI 完全起不来。
+
+成因是我自己给的「把 `ConnectError` 单独拆出来」的建议——用户采纳后改那两行 `except`，缩进一起带坏了。而我在给建议**之前**检查过代码，给完之后没有重验。
+
+**教训**：凡「按建议改过」的文件，验证必须重跑。上一轮的检查结论不能顺延到下一轮。
+
+**问题三：`streamlit run` 起来了 ≠ 脚本能跑。**
+
+`/_stcore/health` 返回 ok、首页 200，看起来一切正常——但 Streamlit 的脚本要等浏览器建立 WebSocket 才执行。上面那个 `NameError` 在 health 检查里完全看不出来。
+
+唯一可靠的验证是 `AppTest.from_file(...).run()` 之后看 `at.exception`。
+
+### 可迁移规则
+
+1. **`st.rerun()` 只能放在 `else` 分支。** 放进 `try` 或 `except` 之后，会把刚渲染的错误提示清掉；同时注意 `rerun` 之前的所有状态变更（`pop`、清空）都会被执行，哪怕是失败路径。
+2. **按建议改过就要重验，不能沿用上一轮结论。** 检查的对象是「磁盘上现在的代码」，不是「我记得的代码」。
+3. **验证服务是否可用，要用能触发真实执行路径的手段。** HTTP 200 / 健康检查通过都只证明「进程在监听」。Streamlit 用 `AppTest`，FastAPI 用 `TestClient`。
+4. **模块级副作用决定依赖闭包，不是 import 语句。** `rag_service.py` 里那行 `VectorStoreService()` 让「只 import 一个正则函数」变成「加载整条向量栈」。看依赖不能只看文件顶部 import。
+
+### 面试素材
+
+- **「UI 层怎么做到不依赖后端实现」**：不靠约定，靠**能验证的判据**。`AppTest` 里查 `sys.modules`，`chromadb` / `langchain` / `openai` / `rag` / `ai` / `api` / `db` / `service` / `llm` 全为 `None`，说明 UI 进程真的一个都没加载。这条判据可以直接写进 CI。
+- **「拆服务/前后端分离怎么防回归」**：先立判据再改。本项目先确定「UI 进程加载的服务端模块必须为空」，再逐处替换，最后用同一判据验收。否则拆到一半「看起来能跑」，实际还留着几条直连。
+
+---
+
+## 2026-11-30 ｜ V1.5 第 5 块：双镜像与 compose 编排
+
+### 目标与结果
+
+| 项 | 结果 |
+|---|---|
+| `Dockerfile.api` | 26 行，镜像 1.53 GB（内容层 324 MB） |
+| `Dockerfile.ui` | 白名单 `COPY`，镜像 782 MB |
+| `docker-compose.yml` | 两服务 + 健康检查 + `service_healthy` 依赖 |
+| 二次构建 | 1.77s，全 `CACHED` |
+| compose 验收 | 7 条全绿 |
+
+### 完成的事
+
+1. **`Dockerfile.api` 的两个非显然依赖。** `libgomp1`：`chromadb` 连带 `onnxruntime`，slim 镜像缺这个库会报 `libgomp.so.1: cannot open shared object file`。`tzdata`：容器默认 UTC，`date.today()` 比北京时间慢 8 小时，早上 8 点前的摄入记录会落到前一天。
+2. **exec 形式 `CMD`。** shell 形式下 PID 1 是 `sh`，`SIGTERM` 不转发给 uvicorn，`docker stop` 十秒后强杀，SQLite 的 `-journal` 残留。
+3. **`COPY requirements.txt` 单独成层。** 改一行源码不会触发 `pip install` 重跑——这是二次构建 1.77s 的原因。
+4. **UI 镜像白名单 `COPY`。** 只拷 `app.py` / `api_client.py` / `pages/` / `utils/` / `config/`。作用不是省体积（不 import 就不加载），而是把「UI 不依赖服务端」变成物理事实：`/app` 里根本没有 `db.py`，写错 import 立刻 `ModuleNotFoundError`。
+5. **`ENV TZ=CST-8`。** POSIX 时区字符串，glibc 内置解析，不需要 `/usr/share/zoneinfo/` 文件，省掉整个 apt 层。前提是代码里没用 `zoneinfo.ZoneInfo()`——它查文件不查环境变量。
+6. **`healthcheck` 用 `python -c` 而不是 `curl`。** `python:3.13-slim` 没有 `curl`。写 curl 会让容器永远 `unhealthy`，然后 UI 永远起不来。
+7. **`depends_on: condition: service_healthy`。** 三种写法差别很大：`[api]` 只保证创建顺序；`service_started` 只保证进程启动；`service_healthy` 才等到探针通过。实测启动时间差 **5.8 秒**（API 09:47:30 → UI 09:47:36），这是 `service_healthy` 真的在等的证据。
+8. **env 分层。** `api` 用 `env_file: .env` 拿 `DASHSCOPE_API_KEY`；`ui` 只用 `environment` 传 `API_BASE_URL`。UI 是唯一对外暴露的服务，容器内 `DASHSCOPE_API_KEY` 实测为 `None`。
+
+### 问题
+
+**问题一：镜像体积预估错了一个量级。**
+
+我说 UI 镜像「应约 50 MB、和 API 差 7 倍」。实测 **782 MB，差 2 倍**。
+
+762 MB 内容层的构成：`pyarrow` 153.5 MB、`pandas` 72.6 MB、`numpy` + `numpy.libs` 61.4 MB、`streamlit` 本体 31.9 MB、`pydeck` 22.7 MB，其余 ~64 MB。
+
+`pyarrow` 是 `streamlit` 的硬依赖（DataFrame 序列化协议），`requirements-ui.txt` 里一个字都没提。**锁的是直接依赖，占空间的是传递依赖**——和之前发现的「容器内 `onnxruntime 1.32.0` 而本机 1.31.0」是同一类问题。
+
+再砍的空间不大：`alpine` 不可行，musl libc 下 numpy / pyarrow 基本没有预编译 wheel，要现场编译，代价远大于省下的体积。782 MB 是这条技术路线的合理水位。
+
+**问题二：改源码后 `docker compose up -d` 不生效。**
+
+给 UI 加门禁后第一次验证，门禁完全没起作用。原因是源码通过 `COPY` 打进镜像，不是挂载——`up -d` 只重建容器、复用旧镜像。
+
+| 改动 | 命令 |
+|---|---|
+| `.env` 的值、端口映射 | `docker compose up -d <svc>` |
+| `.py` 源码、`requirements*.txt`、`Dockerfile` | `docker compose up -d --build <svc>` |
+
+**问题三：`logs/` 挂卷是个设计缺陷。**
+
+`./logs:/app/logs` 让容器内进程和宿主机进程写同一个 `Diet_Assistant_YYYYMMDD.log`（文件名不带进程区分）。Windows 侧表现为写打开 `ERROR_ACCESS_DENIED`，随后删除、改名、清只读属性全部失败，`docker compose down` 也不释放。
+
+结论是删掉挂载：`logger_tool` 同时挂了 `StreamHandler`，日志走 stdout 用 `docker compose logs api` 就能看，挂卷纯属多余。
+
+排障过程本身值得记：连续误判三次（先判工具沙箱、再判只读属性、再判失效 ACE），最后靠「读打开四种共享模式全通、写打开全堵」这组对照定性——真独占连读都会失败。最终用「重命名整个目录」绕过去，因为重命名只动目录项、不需要子文件的写权限。
+
+### 可迁移规则
+
+1. **一个共享目录只给一个写者。** 容器与宿主机共写同一文件，在 Windows 上不是「可能冲突」而是「必然冲突」。日志走 stdout 天然单写者。
+2. **镜像大小的瓶颈在传递依赖。** 想知道镜像为什么大，进容器统计 `site-packages` 各包体积，别看 `requirements.txt`。
+3. **改源码必须 `--build`。** 形成肌肉记忆，否则会在「明明改了却没生效」上反复浪费时间。
+4. **诊断文件故障，先分「读」与「写」。** 读写都失败 → 句柄独占；读通写堵 → 权限面（ACL / 属性 / 保护机制）；只有写失败且 `winerror` 为空 → 大概率是工具层而非文件系统。
+
+### 面试素材
+
+- **「两个容器怎么互相访问」**：compose 建 `<项目名>_default` 桥接网络，内建 DNS 把服务名解析成容器 IP。所以 `http://api:8000` 成立，而 `http://127.0.0.1:8000` 永远不通——那是容器自己的回环。
+- **「容器启动顺序怎么保证」**：`depends_on` 的三种 condition 差别是「创建 / 启动 / 可用」。真正需要的是第三种，配 `healthcheck` + `start_period`。缺 `start_period` 会让应用还没起来就耗完 `retries`。
+- **「为什么不在容器里用 curl 做健康检查」**：slim 镜像没有 curl。用 `python -c` + `urllib`，解释器本来就在。
+
+---
+
+## 2026-11-30 ~ 12-01 ｜ V1.5 第 6 块：compose 收尾与公网 demo
+
+### 目标与结果
+
+| 项 | 结果 |
+|---|---|
+| `/health` 端点 | 根路径、不查库 |
+| compose 端到端 | 7 条全绿 |
+| 公网 demo | Cloudflare Quick Tunnel，外部实测 200 / 0.56s |
+| 访问门禁 | URL 令牌，四条路径验证通过 |
+| 全量测试 | **104 passed** |
+
+### 完成的事
+
+1. **`/health` 放根路径、不带版本前缀、不查库。** 运维端点按惯例在根级，K8s / nginx / 云平台探针都打 `/health`。不复用 `/foods/names` 当探针：那是业务端点，每 10 秒探一次、一天就是 8640 行访问日志；而且语义混淆——「进程活着」和「数据取得到」是两个问题。
+2. **Quick Tunnel 的原理。** `cloudflared` 从本机主动向 Cloudflare 边缘建出站长连接，公网请求从这条连接的反方向送回来。因为是主动出站，NAT 与防火墙天然放行——不需要公网 IP、不需要路由器端口映射。
+3. **访问门禁 `utils/auth_gate.py`。** 约十行：读 `DEMO_ACCESS_TOKEN`，比对 `st.query_params.get('k')`，不等就 `st.error` + `st.stop()`；**未配置环境变量时直接放行**，本地开发不受影响。
+4. **门禁必须两处都加。** Streamlit 把 `pages/` 下每个文件当**独立完整脚本**执行——用户直接访问 `/AI_Mode` 时 `app.py` 根本不运行。只拦 `app.py` 等于给 AI 页面留后门。
+5. **`app.py` 里的调用位置有硬约束。** `st.set_page_config()` 必须是全页第一条 Streamlit 命令，所以 `require_access()` 只能放在它**之后**。放到 import 之后、`set_page_config` 之前，`st.error()` 会先执行，页面直接报 `set_page_config() can only be called as the first Streamlit command`。
+6. **为什么选 URL 令牌而不是密码页。** `st.session_state` 绑在 WebSocket 连接上，刷新就清空、就要重新输密码——演示给面试官看时观感很差，要解决还得再引 cookie 组件库。nginx Basic Auth 更标准，但要正确处理 WebSocket 的 `Upgrade` / `Connection` 头，写漏了页面能加载但永远卡在 "Connecting..."。URL 令牌五分钟能上，强度只够挡随机扫到的人，与当前阶段匹配。
+
+### 问题
+
+**问题一：`?k=<token>` 里的尖括号。**
+
+我把文档模板写成 `?k=<你的24位token>`，尖括号是占位符标记，照抄会连同尖括号一起进 URL。`st.query_params.get('k')` 拿到的是 `<8e5af3...>`，与期望值不等，必然被拦。实测四种传参：
+
+| 传入的 `k` | 结果 |
+|---|---|
+| `8e5af3a4013b442e9b99f79e` | 通过，4 个 selectbox |
+| `<8e5af3a4013b442e9b99f79e>` | 拦下 |
+| `8e5af3a4013b442e9b99f79e `（尾随空格） | 拦下 |
+| ` 8e5af3a4013b442e9b99f79e`（前导空格） | 拦下 |
+
+**问题二：curl 验证不了门禁。**
+
+Streamlit 是 SPA，认证逻辑在 WebSocket 连上之后的服务端脚本里执行。`curl` 只能拿到空壳 HTML，带不带 token、token 对不对，响应完全一样。门禁的验证只能用 `AppTest` 在容器内真跑脚本。
+
+**问题三：Streamlit 会打印公网出口 IP。**
+
+启动日志里有 `External URL: http://<公网IP>:8501`。当前 8501 只绑宿主机、路由器没做映射，无实际风险。但它提醒一件事：这个页面是零认证的，**在门禁生效前不能把隧道链接发给任何人**——谁拿到链接就能看饮食记录、往库里写数据、烧 DashScope 额度。
+
+### 可迁移规则
+
+1. **安全默认值要显式，方便默认值也要显式。** 「未配置 token 就放行」是为了本地开发，但它同时意味着「忘了配 = 裸奔」。这类开关适合 demo，不适合生产；生产该反过来——没配就拒绝。
+2. **SPA 的鉴权不能用 curl 验。** 服务端渲染的页面可以，客户端路由 + WebSocket 驱动的不能。验证手段必须匹配执行模型。
+3. **多页应用的门禁要逐页加。** 每个页面是独立脚本，「入口文件加了一层」不等于全局生效。
+
+### 面试素材
+
+- **「SSE 流式接口怎么带鉴权」**：浏览器的 `EventSource` **不能自定义请求头**，token 没法放 `Authorization`。三条路——query 参数（会进访问日志与 CDN 日志）、cookie（要防 CSRF）、放弃 `EventSource` 改用 `fetch` + `ReadableStream` 手动解析 SSE。本项目前端在 Streamlit 服务端、走 httpx，不受这个限制；但这是真实工程里最容易被追问的一处。
+- **「你的 demo 有没有做鉴权，为什么这么做」**：做了页面级 URL 令牌，没做 JWT。理由是单人 demo 没有多用户场景，JWT 解决的是「API 被直接调用时怎么知道是谁」，而路人碰不到 API（只能通过 UI）。同时说清代价：URL 令牌会进浏览器历史，强度只够挡随机扫到的人。
+
+---
+
+## V1.5 P0 收口（2026-12-01）
+
+| 优先级 | 内容 | 状态 |
+|---|---|---|
+| P0 | FastAPI 骨架 + 三链路 SSE | 完成 |
+| P0 | Streamlit 全走 HTTP（UI 进程零服务端模块） | 完成 |
+| P0 | Docker 双镜像 + compose + 健康检查 | 完成 |
+| P0 | 公网 demo + 访问门禁 | 完成 |
+| P1 | JWT + `user_id` 数据隔离 | 未做（2~3 天，可跳过） |
+| — | Redis / MySQL | 判定不做：无并发场景，迁了是堆技术 |
+
+投递前的实际瓶颈不在技术：算法从零到 200 题、八股、项目复述（当前 62/100，中厂需 75+）。项目深度已够，缺的是讲清楚的能力。
